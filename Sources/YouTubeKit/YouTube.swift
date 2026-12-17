@@ -254,7 +254,7 @@ public class YouTube {
                     let videoInfos = try await self.videoInfos
                     
                     var streams = [Stream]()
-                    var existingITags = Set<Int>()
+                    var indexByITag = [Int: Int]()
                     
                     func process(videoInfo: InnerTube.VideoInfo) async throws {
                         guard let streamingData = videoInfo.streamingData else { return }
@@ -277,9 +277,15 @@ public class YouTube {
                         
                         let newStreams = streamManifest.compactMap { try? Stream(format: $0, availableAt: videoInfo.streamsAvailableAt) }
                         
-                        // make sure only one stream per itag exists
+                        // make sure only one stream per itag exists, preferring the one available
+                        // first: clients with a preroll ad hold their streams back for its length
                         for stream in newStreams {
-                            if existingITags.insert(stream.itag.itag).inserted {
+                            if let index = indexByITag[stream.itag.itag] {
+                                if stream.availableAt < streams[index].availableAt {
+                                    streams[index] = stream
+                                }
+                            } else {
+                                indexByITag[stream.itag.itag] = streams.count
                                 streams.append(stream)
                             }
                         }
