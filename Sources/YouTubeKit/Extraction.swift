@@ -408,7 +408,7 @@ class Extraction {
 #if canImport(JavaScriptCore)
     /// apply the decrypted signature to the stream manifest
     class func applySignature(streamManifest: inout [InnerTube.StreamingData.Format], videoInfo: InnerTube.VideoInfo, js: String) throws {
-        let solver = try SignatureSolver(js: js)
+        let solver = try SignatureSolver.shared(for: js)
 
         var sigInputs: [String] = []
         var nInputs: [String] = []

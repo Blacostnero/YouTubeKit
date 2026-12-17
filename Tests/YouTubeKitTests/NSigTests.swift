@@ -223,6 +223,34 @@ struct NSigTests {
             #expect(calculatedN == pair.output)
         }
     }
+
+    @Test
+    func reusedSolverGivesTheSameResultsFromThePreprocessedPlayer() async throws {
+        let playerURL = URL(string: "https://www.youtube.com/s/player/3661b2b3/player_ias_tcl.vflset/en_US/base.js")!
+        let request = NSigPlayerRequest.Pair(input: "rYKKd90cGmViBQaX", output: "40yTxc5suauj")
+        let js = try await downloadJavascript(fromURL: playerURL)
+        let solveRequest = SignatureSolver.SolveRequest(nInputs: [request.input], sigInputs: [])
+
+        var preprocessed: String?
+        let solver = try SignatureSolver(js: js)
+        solver.onPreprocessed = { preprocessed = $0 }
+        let first = try solver.batchSolve(request: solveRequest)
+        let second = try solver.batchSolve(request: solveRequest)
+        #expect(first.nMap[request.input] == request.output)
+        #expect(second.nMap[request.input] == request.output)
+
+        // A new solver starting from the stored copy doesn't need the player at all.
+        let fromCopy = try SignatureSolver(js: "", preprocessedPlayer: try #require(preprocessed))
+        #expect(try fromCopy.batchSolve(request: solveRequest).nMap[request.input] == request.output)
+    }
+
+    @Test
+    func sharedSolverIsReusedForTheSamePlayer() throws {
+        let js = "var a = 1;"
+        #expect(try SignatureSolver.shared(for: js) === SignatureSolver.shared(for: js))
+        #expect(SignatureSolver.cacheKey(for: js) == SignatureSolver.cacheKey(for: String(js)))
+        #expect(SignatureSolver.cacheKey(for: js) != SignatureSolver.cacheKey(for: "var a = 2;"))
+    }
     
 }
 

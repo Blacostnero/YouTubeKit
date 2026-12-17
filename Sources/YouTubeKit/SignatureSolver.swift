@@ -18,9 +18,20 @@ class SignatureSolver {
     private let ctx: JSContext
     
     private let playerJS: String
-    
-    init(js: String) throws {
+
+    /// The parts of `playerJS` the solvers need, produced by the first solve. Parsing the whole
+    /// player (several MB) is by far the slowest step, so later solves start from this instead.
+    private var preprocessedPlayer: String?
+
+    /// Called with `preprocessedPlayer` once the first solve produces it, so it can be stored.
+    var onPreprocessed: ((String) -> Void)?
+
+    /// Solving reuses one JavaScript context; solves from several threads take turns.
+    private let lock = NSLock()
+
+    init(js: String, preprocessedPlayer: String? = nil) throws {
         self.playerJS = js
+        self.preprocessedPlayer = preprocessedPlayer
         
         guard let context = JSContext(virtualMachine: vm) else {
             throw SignatureSolverError.contextCreationFailed
@@ -163,21 +174,49 @@ class SignatureSolver {
     }
     
     func batchSolve(request: SolveRequest) throws -> SolveResponse {
+        lock.lock()
+        defer { lock.unlock() }
 
         let requests = [
             Request(type: .n, challenges: request.nInputs),
             Request(type: .sig, challenges: request.sigInputs)
         ]
 
+        if let preprocessedPlayer {
+            let input = Input(
+                type: .preprocessedPlayer,
+                player: nil,
+                preprocessed_player: preprocessedPlayer,
+                requests: requests,
+                output_preprocessed: false
+            )
+            do {
+                return try makeResponse(from: try solve(with: input), requests: requests)
+            } catch {
+                // A stale or damaged copy: start over from the whole player.
+                os_log("Preprocessed player failed, parsing the player again: %{public}@", log: Self.log, type: .info, error.localizedDescription)
+                self.preprocessedPlayer = nil
+            }
+        }
+
         let input = Input(
             type: .player,
             player: self.playerJS,
             preprocessed_player: nil,
             requests: requests,
-            output_preprocessed: false
+            output_preprocessed: true
         )
 
         let response = try solve(with: input)
+        let solved = try makeResponse(from: response, requests: requests)
+        if let preprocessed = response.preprocessed_player {
+            preprocessedPlayer = preprocessed
+            onPreprocessed?(preprocessed)
+        }
+        return solved
+    }
+
+    private func makeResponse(from response: Response, requests: [Request]) throws -> SolveResponse {
 
         var nMap: [String: String] = [:]
         var sigMap: [String: String] = [:]
@@ -202,6 +241,84 @@ class SignatureSolver {
         }
 
         return SolveResponse(nMap: nMap, sigMap: sigMap)
+    }
+}
+
+// MARK: - Shared solver
+
+extension SignatureSolver {
+
+    private static let sharedLock = NSLock()
+#if swift(>=5.10)
+    nonisolated(unsafe) private static var sharedSolver: SignatureSolver?
+#else
+    private static var sharedSolver: SignatureSolver?
+#endif
+
+    /// A solver for `js` shared between calls, so the player is parsed once instead of for every
+    /// stream request. Its preprocessed form is also kept in the caches directory, so it isn't
+    /// parsed again after a relaunch either, until YouTube ships a new player.
+    static func shared(for js: String) throws -> SignatureSolver {
+        sharedLock.lock()
+        defer { sharedLock.unlock() }
+
+        // `YouTube` caches the player string, so this is usually the same storage and cheap.
+        if let sharedSolver, sharedSolver.playerJS == js {
+            return sharedSolver
+        }
+        let key = cacheKey(for: js)
+        let solver = try SignatureSolver(js: js, preprocessedPlayer: PreprocessedPlayerStore.load(key: key))
+        solver.onPreprocessed = { PreprocessedPlayerStore.save($0, key: key) }
+        sharedSolver = solver
+        return solver
+    }
+
+    /// A stable fingerprint of the player (64-bit FNV-1a and length). `Hasher` can't be used:
+    /// its values change between launches.
+    static func cacheKey(for js: String) -> String {
+        var js = js
+        return js.withUTF8 { bytes in
+            var hash: UInt64 = 0xcbf29ce484222325
+            for byte in bytes {
+                hash = (hash ^ UInt64(byte)) &* 0x100000001b3
+            }
+            return String(hash, radix: 16) + "-" + String(bytes.count)
+        }
+    }
+}
+
+/// Keeps the latest preprocessed player on disk.
+private enum PreprocessedPlayerStore {
+
+    private static let log = OSLog(subsystem: "YouTubeKit", category: "PreprocessedPlayerStore")
+
+    private static var directory: URL? {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("YouTubeKit", isDirectory: true)
+    }
+
+    private static func fileURL(key: String) -> URL? {
+        directory?.appendingPathComponent("preprocessed-player-\(key).js")
+    }
+
+    static func load(key: String) -> String? {
+        guard let url = fileURL(key: key) else { return nil }
+        return try? String(contentsOf: url, encoding: .utf8)
+    }
+
+    /// Saves `player`, replacing the copy of any older player.
+    static func save(_ player: String, key: String) {
+        guard let directory, let url = fileURL(key: key) else { return }
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let old = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+            for file in old where file.lastPathComponent.hasPrefix("preprocessed-player-") && file != url {
+                try? FileManager.default.removeItem(at: file)
+            }
+            try player.write(to: url, atomically: true, encoding: .utf8)
+        } catch {
+            os_log("Couldn't save the preprocessed player: %{public}@", log: log, type: .info, error.localizedDescription)
+        }
     }
 }
 #endif
